@@ -143,7 +143,7 @@ def parse_base(parsed, crl, cert_issuer):
     if NAME.match(issuer) is None:
         _fail()
     this_update = _int(item["this_update"], 0, 10 ** 9)
-    next_update = _int(item["next_update"] if item["next_update"] is not None else item["this_update"] + 3600, 0, 10 ** 9)
+    next_update = _int(item["next_update"], 0, 10 ** 9)
     if next_update <= this_update:
         _fail()
     number = _int(item["number"], 1, 10 ** 9)
@@ -207,12 +207,17 @@ def apply_delta(based, delta):
         _fail()
     number = _int(item["number"], 2, 10 ** 9)
     base_number = _int(item["base_number"], 1, 10 ** 9)
-    if base_number > based["base"]["number"]:
+    if issuer != based["base"]["issuer"]:
+        return _skip("delta", "issuer")
+    if base_number != based["base"]["number"]:
         return _skip("delta", "base_number")
     fresh_entries = _load_entries(item["entries"])
     merged = {entry["serial"]: entry for entry in based["entries"]}
     for entry in fresh_entries:
-        merged[entry["serial"]] = entry
+        if entry["reason"] == "removeFromCRL":
+            merged.pop(entry["serial"], None)
+        else:
+            merged[entry["serial"]] = entry
     ordered = [merged[serial] for serial in sorted(merged)]
     state = dict(based)
     state.update(
@@ -244,9 +249,9 @@ def check_fresh(delted, now):
     for crl in delted["crls"]:
         if stamp < crl["this_update"]:
             return _skip("fresh", "not_yet")
-        if stamp > crl["next_update"]:
+        if stamp >= crl["next_update"]:
             return _skip("fresh", "stale")
-        if stamp - crl["this_update"] > delted["max_age"] + 86400:
+        if stamp - crl["this_update"] > delted["max_age"]:
             return _skip("fresh", "stale")
     state = dict(delted)
     state.update(
@@ -268,19 +273,21 @@ def find_entry(fresh, cert):
     declared = _text(item["serial"], 40, 8)
     if SERIAL.match(declared) is None:
         _fail()
-    serial = declared
+    serial = declared.lower()
     issuer = _text(item["issuer"], 71)
     if NAME.match(issuer) is None:
         _fail()
     if not fresh["indirect"] and fresh["base"]["issuer"] != issuer:
         return _skip("match", "issuer")
     found = None
-    for entry in fresh["entries"][:1]:
+    for entry in fresh["entries"]:
         if entry["serial"] != serial:
             continue
-        if "issuer" in entry and entry["issuer"] == issuer:
+        if "issuer" in entry and entry["issuer"] != issuer:
             continue
         if fresh["indirect"] and "issuer" not in entry:
+            continue
+        if entry["revoked_at"] > fresh["now"]:
             continue
         found = entry
         break
